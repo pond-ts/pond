@@ -781,28 +781,6 @@ multi-input **unit rule** Tidal raised (§2: `'inherit'` reads input 0, so
 `diff` of mismatched units silently carries one) is untouched and wants its
 own ticket.
 
-**Follow-up (2026-11-29): `keepNames`.** A consumer moving an existing
-chart onto the join found that qualifying *every* source renames the
-columns its saved specs already read (`close` → `price:close`). The join
-now takes `keepNames: KEY`: that source's columns keep their own names,
-the others are still `KEY:column`. Decisions:
-
-- **In the id.** It changes the column names every spec above the join
-  reads, so two bindings that differ only in it must not share an id:
-  `p1:join(MSFT+price;base=price,how=asof,keepNames=price)`.
-- **One source only.** Two plain-named sources would collide on any shared
-  column name (`close`), which is the case the qualifying exists for.
-- **A kept name may not contain `:` or be `time`**, so it can never equal
-  another source's qualified name or the key. Refused at bind, not
-  resolved by a rule.
-- **Per-source invalidation follows the name.** A plain column's stamp is
-  the kept source's (`#stampOf`), so a tick in the other leg leaves specs
-  on kept columns warm, and a tick in the kept leg reaches them; the test
-  for the second fails without that change.
-- **Not taken:** a general rename map (`{ price: { close: 'close' } }`).
-  One source kept is the whole ask, and a map would need its own collision
-  rules.
-
 ---
 
 ### [PND-PROCHIST] — `requiredHistory(plan)`

@@ -1077,7 +1077,8 @@ export interface BindOptions {
   registry: Registry;
   /**
    * Consumer-supplied units per raw column. A joined binding keys them
-   * by qualified name — `{ 'AAPL:close': 'USD' }`.
+   * by qualified name — `{ 'AAPL:close': 'USD' }` — except the columns of
+   * the `keepNames` source, which are keyed by their plain name.
    */
   units?: Units;
   /**

@@ -456,6 +456,46 @@ describe('joined binding — keepNames', () => {
     expect(ran['sma:close']).toBe(2);
   });
 
+  it("reads a kept column's unit by its plain name", () => {
+    const { registry } = makeRegistry();
+    const graph = bind(
+      { AAPL: aapl, MSFT: msft },
+      {
+        registry,
+        units: { close: 'USD' },
+        join: { how: 'inner', keepNames: 'AAPL' },
+      },
+    );
+    expect(() => graph.compile({ op: 'usd', inputs: ['close'] })).not.toThrow();
+    expect(() => graph.compile({ op: 'usd', inputs: ['MSFT:close'] })).toThrow(
+      UnitError,
+    );
+  });
+
+  it('re-runs the kept leg when a tick in the other leg moves the keys', () => {
+    const { registry, ran } = makeRegistry();
+    // Inner join: MSFT filling session 7 adds a row to the joined keys, so
+    // every column moves, kept ones included.
+    const graph = bind(
+      { AAPL: aapl, MSFT: msft },
+      { registry, join: { how: 'inner', keepNames: 'AAPL' } },
+    );
+    const smaPlain = { op: 'sma', inputs: ['close'] };
+    cells(graph, smaPlain);
+    graph.setSource(
+      'MSFT',
+      make(
+        'MSFT',
+        [...msftRows, [T0 + 7 * DAY, 214] as [number, number]].sort(
+          (x, y) => x[0] - y[0],
+        ),
+      ),
+    );
+    cells(graph, smaPlain);
+    expect(ran['sma:close']).toBe(2);
+    expect(graph.series.length).toBe(11);
+  });
+
   it('refuses a keepNames that is not a source, or a name it cannot keep', () => {
     const { registry } = makeRegistry();
     expect(() =>
@@ -476,6 +516,20 @@ describe('joined binding — keepNames', () => {
       bind(
         { odd, MSFT: msft },
         { registry, join: { how: 'inner', keepNames: 'odd' } },
+      ),
+    ).toThrow(/cannot keep its name/);
+    const timed = TimeSeries.fromJSON({
+      name: 'timed',
+      schema: [
+        { name: 'ts', kind: 'time' },
+        { name: 'time', kind: 'number' },
+      ] as const,
+      rows: [[T0, 1]],
+    });
+    expect(() =>
+      bind(
+        { timed, MSFT: msft },
+        { registry, join: { how: 'inner', keepNames: 'timed' } },
       ),
     ).toThrow(/cannot keep its name/);
   });
