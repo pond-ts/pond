@@ -381,3 +381,158 @@ describe('joined binding — rejected shapes', () => {
     ).toThrow(/repeats timestamp/);
   });
 });
+
+describe('joined binding — keepNames', () => {
+  it("leaves one source's names plain and qualifies the rest", () => {
+    const { registry } = makeRegistry();
+    const graph = bind(
+      { price: aapl, MSFT: msft },
+      { registry, join: { how: 'asof', base: 'price', keepNames: 'price' } },
+    );
+    expect(graph.series.schema.map((c) => c.name)).toEqual([
+      'time',
+      'MSFT:close',
+      'close',
+    ]);
+    // A spec written for the single-source graph reads the same column.
+    const plain = { op: 'sma', inputs: ['close'] };
+    expect(cells(graph, plain)).toEqual(cells(bind(aapl, { registry }), plain));
+    expect(() => graph.compile({ op: 'sma', inputs: ['price:close'] })).toThrow(
+      UnknownColumnError,
+    );
+  });
+
+  it('is in the join id', () => {
+    const { registry } = makeRegistry();
+    const sources = { price: aapl, MSFT: msft };
+    const kept = bind(sources, {
+      registry,
+      join: { how: 'asof', base: 'price', keepNames: 'price' },
+    });
+    const qualified = bind(sources, {
+      registry,
+      join: { how: 'asof', base: 'price' },
+    });
+    expect(kept.join!.id).toBe(
+      'p1:join(MSFT+price;base=price,how=asof,keepNames=price)',
+    );
+    expect(qualified.join!.id).toBe('p1:join(MSFT+price;base=price,how=asof)');
+    expect(
+      bind(sources, { registry, join: { how: 'inner', keepNames: 'MSFT' } })
+        .join!.id,
+    ).toBe('p1:join(MSFT+price;how=inner,keepNames=MSFT)');
+  });
+
+  it('a tick in the other leg leaves the kept leg warm', () => {
+    const { registry, ran } = makeRegistry();
+    const graph = bind(
+      { AAPL: aapl, MSFT: msft },
+      { registry, join: { how: 'asof', base: 'AAPL', keepNames: 'AAPL' } },
+    );
+    const smaPlain = { op: 'sma', inputs: ['close'] };
+    const plan = [smaPlain, smaM, { op: 'ratio', inputs: [smaPlain, smaM] }];
+    const pull = () => plan.forEach((s) => cells(graph, s));
+    pull();
+    const held = graph.columnOf(graph.compile(smaPlain), '');
+    const filled = make(
+      'MSFT',
+      [...msftRows, [T0 + 7 * DAY, 214] as [number, number]].sort(
+        (x, y) => x[0] - y[0],
+      ),
+    );
+    graph.setSource('MSFT', filled);
+    pull();
+    expect(ran).toEqual({ 'sma:close': 1, 'sma:MSFT:close': 2, ratio: 2 });
+    expect(graph.columnOf(graph.compile(smaPlain), '')).toBe(held);
+    // And a tick in the kept leg does reach it.
+    graph.setSource(
+      'AAPL',
+      make(
+        'AAPL',
+        aaplRows.map(([t, v]) => [t, v + 1]),
+      ),
+    );
+    pull();
+    expect(ran['sma:close']).toBe(2);
+  });
+
+  it("reads a kept column's unit by its plain name", () => {
+    const { registry } = makeRegistry();
+    const graph = bind(
+      { AAPL: aapl, MSFT: msft },
+      {
+        registry,
+        units: { close: 'USD' },
+        join: { how: 'inner', keepNames: 'AAPL' },
+      },
+    );
+    expect(() => graph.compile({ op: 'usd', inputs: ['close'] })).not.toThrow();
+    expect(() => graph.compile({ op: 'usd', inputs: ['MSFT:close'] })).toThrow(
+      UnitError,
+    );
+  });
+
+  it('re-runs the kept leg when a tick in the other leg moves the keys', () => {
+    const { registry, ran } = makeRegistry();
+    // Inner join: MSFT filling session 7 adds a row to the joined keys, so
+    // every column moves, kept ones included.
+    const graph = bind(
+      { AAPL: aapl, MSFT: msft },
+      { registry, join: { how: 'inner', keepNames: 'AAPL' } },
+    );
+    const smaPlain = { op: 'sma', inputs: ['close'] };
+    cells(graph, smaPlain);
+    graph.setSource(
+      'MSFT',
+      make(
+        'MSFT',
+        [...msftRows, [T0 + 7 * DAY, 214] as [number, number]].sort(
+          (x, y) => x[0] - y[0],
+        ),
+      ),
+    );
+    cells(graph, smaPlain);
+    expect(ran['sma:close']).toBe(2);
+    expect(graph.series.length).toBe(11);
+  });
+
+  it('refuses a keepNames that is not a source, or a name it cannot keep', () => {
+    const { registry } = makeRegistry();
+    expect(() =>
+      bind(
+        { AAPL: aapl, MSFT: msft },
+        { registry, join: { how: 'inner', keepNames: 'SPY' } },
+      ),
+    ).toThrow(/keepNames 'SPY' is not a source/);
+    const odd = TimeSeries.fromJSON({
+      name: 'odd',
+      schema: [
+        { name: 'time', kind: 'time' },
+        { name: 'MSFT:close', kind: 'number' },
+      ] as const,
+      rows: [[T0, 1]],
+    });
+    expect(() =>
+      bind(
+        { odd, MSFT: msft },
+        { registry, join: { how: 'inner', keepNames: 'odd' } },
+      ),
+    ).toThrow(/cannot keep its name/);
+    // The types insist a time key is named 'time'; a source built from
+    // untyped JSON can still name it otherwise, freeing 'time' for a value.
+    const timed = TimeSeries.fromJSON({
+      name: 'timed',
+      schema: [
+        { name: 'ts', kind: 'time' },
+        { name: 'time', kind: 'number' },
+      ],
+      rows: [[T0, 1]],
+    } as never) as unknown as typeof msft;
+    expect(() =>
+      bind(
+        { timed, MSFT: msft },
+        { registry, join: { how: 'inner', keepNames: 'timed' } },
+      ),
+    ).toThrow(/cannot keep its name/);
+  });
+});

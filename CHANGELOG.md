@@ -84,6 +84,16 @@ include new features and type-level changes; patch bumps are strictly additive.
 
 ### Added
 
+- **`@pond-ts/process`: `keepNames` on a join.** `bind({ price, SPY },
+  { registry, join: { how: 'asof', base: 'price', keepNames: 'price' } })`
+  leaves `price`'s columns under their own names (`close`, not
+  `price:close`) and qualifies only the other sources' (`SPY:close`). A
+  consumer whose saved specs read one source's plain column names can join
+  a second source in without renaming them. It is in the join's id
+  (`…;base=price,how=asof,keepNames=price`). Refused when it names no
+  source, or when a kept name contains `:` or is `time`. Asked for by a
+  consumer adding a benchmark series to an existing chart.
+
 - **Docs: a Python API reference** at `/docs/python/api/`: every class,
   method and function of `pond` (`pip install pond-timeseries`) with its
   signature and description, ten pages in all, including the 109 study

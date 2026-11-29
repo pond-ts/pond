@@ -290,6 +290,7 @@ export class BoundGraph {
           new Map(names.map((n) => [n, current[n]!])),
           alignment,
           this.join!.id,
+          policy.keepNames,
         );
       },
       { kind: this.join!.id },
@@ -302,7 +303,11 @@ export class BoundGraph {
    */
   #stampOf(column: string): number {
     const at = column.indexOf(SOURCE_SEPARATOR);
-    return this.#stamps.get(at < 0 ? column : column.slice(0, at)) ?? 0;
+    // A plain name in a joined graph is a kept name: its source is
+    // `keepNames` (kept names never contain the separator).
+    const source =
+      at < 0 ? (this.join?.policy.keepNames ?? column) : column.slice(0, at);
+    return this.#stamps.get(source) ?? 0;
   }
 
   /** Bytes currently retained across every materialized node value. */
@@ -1072,7 +1077,8 @@ export interface BindOptions {
   registry: Registry;
   /**
    * Consumer-supplied units per raw column. A joined binding keys them
-   * by qualified name — `{ 'AAPL:close': 'USD' }`.
+   * by qualified name — `{ 'AAPL:close': 'USD' }` — except the columns of
+   * the `keepNames` source, which are keyed by their plain name.
    */
   units?: Units;
   /**
@@ -1098,7 +1104,9 @@ export interface BindOptions {
  * whose columns are `KEY:column` — so a spec can take `AAPL:close` and
  * `MSFT:close` as its two inputs. The policy (`inner`, or `asof` onto a
  * named `base`) is required and is in the join's id, `graph.join.id`,
- * because the two give different answers. See `join.ts`.
+ * because the two give different answers. `keepNames: KEY` leaves one
+ * source's columns under their own names (`close`, not `KEY:close`), so
+ * specs written for that source alone still resolve. See `join.ts`.
  */
 export function bind(
   series: TimeSeries<SeriesSchema>,
