@@ -43,10 +43,21 @@ import { TimeSeries } from 'pond-ts';
 import type { SeriesSchema } from 'pond-ts';
 import { esc } from './identity.js';
 
-/** How a joined binding aligns its sources. Required — see the module doc. */
+/**
+ * How a joined binding aligns its sources. Required — see the module doc.
+ *
+ * `keepNames` names one source whose columns keep their own names (`close`,
+ * not `price:close`); every other source's are still qualified. It lets a
+ * consumer that already reads one source's columns by their plain names
+ * join a second source in without renaming those reads. It is in the id.
+ */
 export type JoinPolicy =
-  | { readonly how: 'inner' }
-  | { readonly how: 'asof'; readonly base: string };
+  | { readonly how: 'inner'; readonly keepNames?: string }
+  | {
+      readonly how: 'asof';
+      readonly base: string;
+      readonly keepNames?: string;
+    };
 
 /** What a joined graph reports about its join. */
 export interface JoinInfo {
@@ -88,6 +99,23 @@ export function checkJoin(
       `as-of join base '${String(policy.base)}' is not a source — sources are ${keys.map((k) => `'${k}'`).join(', ')}`,
     );
   }
+  const keep = policy.keepNames;
+  if (keep !== undefined) {
+    if (!keys.includes(keep)) {
+      throw new ProcessError(
+        `join keepNames '${String(keep)}' is not a source — sources are ${keys.map((k) => `'${k}'`).join(', ')}`,
+      );
+    }
+    for (const c of sources[keep]!.schema.slice(1)) {
+      // A plain name with the separator in it could equal another source's
+      // qualified one, and 'time' is the joined series' key.
+      if (c.name.includes(SOURCE_SEPARATOR) || c.name === 'time') {
+        throw new ProcessError(
+          `source '${keep}' column '${c.name}' cannot keep its name in a join — a kept name must not contain '${SOURCE_SEPARATOR}' or be 'time'`,
+        );
+      }
+    }
+  }
 }
 
 /** One source's shape: time-keyed, number or string value columns. */
@@ -116,8 +144,11 @@ export function joinId(sources: readonly string[], policy: JoinPolicy): string {
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
     .map(esc)
     .join('+');
-  const params =
+  let params =
     policy.how === 'asof' ? `base=${esc(policy.base)},how=asof` : 'how=inner';
+  if (policy.keepNames !== undefined) {
+    params += `,keepNames=${esc(policy.keepNames)}`;
+  }
   return `p1:join(${names};${params})`;
 }
 
@@ -221,11 +252,15 @@ export function sameKeys(a: Float64Array, b: Float64Array): boolean {
   return true;
 }
 
-/** Builds the aligned series: one `SOURCE:column` per source column. */
+/**
+ * Builds the aligned series: one `SOURCE:column` per source column, or
+ * the plain name for the source `keepNames` names.
+ */
 export function assembleJoined(
   sources: ReadonlyMap<string, TimeSeries<SeriesSchema>>,
   alignment: Alignment,
   name: string,
+  keepNames?: string,
 ): TimeSeries<SeriesSchema> {
   const schema: { name: string; kind: string }[] = [
     { name: 'time', kind: 'time' },
@@ -235,7 +270,10 @@ export function assembleJoined(
   for (const [source, series] of sources) {
     const rows = alignment.rows.get(source)!;
     for (const def of series.schema.slice(1)) {
-      const qualified = `${source}${SOURCE_SEPARATOR}${def.name}`;
+      const qualified =
+        source === keepNames
+          ? def.name
+          : `${source}${SOURCE_SEPARATOR}${def.name}`;
       const col = series.column(def.name as never) as unknown as {
         at(i: number): unknown;
         toFloat64Array?: () => Float64Array;
