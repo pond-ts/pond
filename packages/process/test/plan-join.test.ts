@@ -518,14 +518,16 @@ describe('joined binding — keepNames', () => {
         { registry, join: { how: 'inner', keepNames: 'odd' } },
       ),
     ).toThrow(/cannot keep its name/);
+    // The types insist a time key is named 'time'; a source built from
+    // untyped JSON can still name it otherwise, freeing 'time' for a value.
     const timed = TimeSeries.fromJSON({
       name: 'timed',
       schema: [
         { name: 'ts', kind: 'time' },
         { name: 'time', kind: 'number' },
-      ] as const,
+      ],
       rows: [[T0, 1]],
-    });
+    } as never) as unknown as typeof msft;
     expect(() =>
       bind(
         { timed, MSFT: msft },
