@@ -27,7 +27,10 @@ pub struct OpContext<'a> {
     pub id: &'a str,
     /// The row times (milliseconds since 1970, UTC).
     pub times: &'a [i64],
-    /// The bound data, whose key an op can share rather than copy.
+    /// The bound data, whose key an op can share rather than copy. An op
+    /// reads values only through its declared inputs: in a joined graph a
+    /// new series for one source does not recompute an op that never named
+    /// that source's columns, so a column read from here could be stale.
     pub series: &'a TimeSeries,
 }
 
@@ -163,6 +166,16 @@ fn year_text(y: i64) -> String {
 fn day_text(ms: i64) -> String {
     let (y, m, d) = civil(ms.div_euclid(DAY_MS));
     format!("{}-{m:02}-{d:02}", year_text(y))
+}
+
+/// `new Date(ms).toISOString()`, milliseconds always written.
+pub(crate) fn iso_string(ms: i64) -> String {
+    let text = instant_text(ms);
+    if ms.rem_euclid(1000) == 0 {
+        format!("{}.000Z", &text[..text.len() - 1])
+    } else {
+        text
+    }
 }
 
 /// `toISOString()` without a `.000` millisecond part.

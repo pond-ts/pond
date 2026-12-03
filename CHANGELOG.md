@@ -84,6 +84,25 @@ include new features and type-level changes; patch bumps are strictly additive.
 
 ### Added
 
+- **`pond-process` (Rust): joins.** The Rust port can now bind several
+  sources behind one step, as `@pond-ts/process` does with
+  `bind(record, { join })`: `BoundGraph::joined(sources, policy, …)`, or
+  `Host::add_joined(id, sources, policy)` for a host. Both policies (`inner`
+  and `asof` with a `base`) and `keep_names` give the same ids, columns,
+  values and errors as TypeScript, checked against new cases in the parity
+  fixture. A new series for one source (`set_joined_source`, or
+  `add_joined` again with the same keys and policy) recomputes only the
+  steps that read that source, unless the aligned timestamps moved. Asked
+  for by a consumer moving its processing into a Rust desktop backend.
+
+### Changed
+
+- **`pond-process` (Rust): `BoundGraph::set_source` returns `Result`.** On a
+  joined graph it refuses and says to name the source
+  (`set_joined_source(key, series)`), as `setSource` does in TypeScript;
+  on a plain graph it always succeeds. `Host::add` given the id of a joined
+  dataset replaces it with a plain one.
+
 - **`@pond-ts/process`: `keepNames` on a join.** `bind({ price, SPY },
   { registry, join: { how: 'asof', base: 'price', keepNames: 'price' } })`
   leaves `price`'s columns under their own names (`close`, not

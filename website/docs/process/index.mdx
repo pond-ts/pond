@@ -149,17 +149,18 @@ checked against a file of cases the TypeScript package writes
 (`packages/process/test/fixtures/parity.json`), so the two cannot drift
 apart without a test failing.
 
-|                                                              | TypeScript                 | Rust                                                           |
-| ------------------------------------------------------------ | -------------------------- | -------------------------------------------------------------- |
-| Registry: your own ops and folds, param checks, `describe()` | Yes                        | Yes                                                            |
-| Slot and nested requests, every error policy, `toWire`       | Yes                        | Yes                                                            |
-| Host: datasets, byte budget, async sources, `maxSources`     | Yes                        | Yes                                                            |
-| Basic ops, standard and summary folds                        | Yes                        | Yes                                                            |
-| Finance studies as steps                                     | Yes                        | Yes, except the session studies (they need a trading calendar) |
-| Fluent builder (`process(registry, …)`)                      | Yes                        | No: write the JSON                                             |
-| Joins, ranged recompute (`runRange`), the live graph         | Yes                        | Not yet                                                        |
-| JSON Schema for a model (`toJsonSchema`)                     | Yes                        | Not yet: `describe()` gives the same facts as plain JSON       |
-| Running requests in parallel                                 | A worker pool (`HostPool`) | Threads inside one host (`with_threads`)                       |
+|                                                              | TypeScript                     | Rust                                                                              |
+| ------------------------------------------------------------ | ------------------------------ | --------------------------------------------------------------------------------- |
+| Registry: your own ops and folds, param checks, `describe()` | Yes                            | Yes                                                                               |
+| Slot and nested requests, every error policy, `toWire`       | Yes                            | Yes                                                                               |
+| Host: datasets, byte budget, async sources, `maxSources`     | Yes                            | Yes                                                                               |
+| Basic ops, standard and summary folds                        | Yes                            | Yes                                                                               |
+| Finance studies as steps                                     | Yes                            | Yes, except the session studies (they need a trading calendar)                    |
+| Fluent builder (`process(registry, …)`)                      | Yes                            | No: write the JSON                                                                |
+| Joins: several sources behind one step, inner or as-of       | Yes (`bind(record, { join })`) | Yes (`BoundGraph::joined`, and `Host::add_joined`, which TypeScript's host lacks) |
+| Ranged recompute (`runRange`), the live graph                | Yes                            | Not yet                                                                           |
+| JSON Schema for a model (`toJsonSchema`)                     | Yes                            | Not yet: `describe()` gives the same facts as plain JSON                          |
+| Running requests in parallel                                 | A worker pool (`HostPool`)     | Threads inside one host (`with_threads`)                                          |
 
 Python and the WebAssembly bridge do not have processing graphs yet.
 

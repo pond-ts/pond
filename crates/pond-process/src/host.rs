@@ -16,6 +16,7 @@ use serde_json::{Map, Value};
 
 use crate::error::{ErrorKind, ProcessError, Result};
 use crate::graph::BoundGraph;
+use crate::join::JoinPolicy;
 use crate::registry::Registry;
 use crate::run::{RunResult, run};
 use crate::source::{SourceRef, source_id};
@@ -202,10 +203,58 @@ impl Host {
             Some(slot) => slot.1 = series.clone(),
             None => self.sources.push((id.clone(), series.clone())),
         }
-        if let Some(graph) = self.graphs.get_mut(&id) {
-            graph.set_source(series);
+        if let Some(graph) = self.graphs.get_mut(&id)
+            && graph.set_source(series).is_err()
+        {
+            // It was a joined dataset; it is a single one now.
+            self.graphs.remove(&id);
         }
         self
+    }
+
+    /// Adds a dataset that joins several sources behind one node
+    /// ([`BoundGraph::joined`]), or gives an existing one new data. Given
+    /// the same keys and policy as before, only the sources whose series
+    /// changed are replaced, and only nodes reading them recompute.
+    pub fn add_joined(
+        &mut self,
+        id: impl Into<String>,
+        sources: Vec<(String, Arc<TimeSeries>)>,
+        policy: JoinPolicy,
+    ) -> Result<&mut Self> {
+        let id = id.into();
+        crate::join::check_join(&sources, &policy)?;
+        let same = self
+            .graphs
+            .get(&id)
+            .and_then(|g| g.join())
+            .is_some_and(|j| {
+                j.policy == policy
+                    && j.sources.len() == sources.len()
+                    && sources.iter().all(|(k, _)| j.sources.contains(k))
+            });
+        if same {
+            let graph = self.graphs.get_mut(&id).expect("checked");
+            for (key, series) in sources {
+                graph.set_joined_source(&key, series)?;
+            }
+        } else {
+            let mut graph = BoundGraph::joined(
+                sources,
+                policy,
+                self.registry.clone(),
+                self.units.clone(),
+                self.budget_bytes,
+            )?;
+            graph.set_threads(self.threads, self.parallel_min_rows);
+            self.graphs.insert(id.clone(), graph);
+        }
+        let series = self.graphs[&id].series().clone();
+        match self.sources.iter_mut().find(|(k, _)| *k == id) {
+            Some(slot) => slot.1 = series,
+            None => self.sources.push((id, series)),
+        }
+        Ok(self)
     }
 
     /// Whether a dataset is held.
