@@ -122,7 +122,9 @@ export interface StudyRunOptions extends StudyOpsOptions {
   /**
    * The input role names the host declared, in the catalog's input order
    * (`['input']` for an `sma` declared with an `input` role). Defaults to
-   * the catalog's own (`column`, or `high`/`low`/`close`, …).
+   * the catalog's own (`column`, or `high`/`low`/`close`, …); an empty
+   * list means the same. A name the op does not declare fails when the op
+   * runs.
    */
   readonly roles?: readonly string[];
 }
@@ -143,12 +145,14 @@ export function studyRun(
   options: StudyRunOptions = {},
 ): OpDef['run'] {
   if (d.anchor === 'session' && options.sessions === undefined) {
-    throw new Error(
-      `${d.name} needs sessions — pass studyOp(d, { sessions: calendar })`,
-    );
+    throw new Error(`${d.name} needs sessions — pass { sessions: calendar }`);
   }
   const catalogRoles = d.inputs.map((i) => i.role);
-  const roles = options.roles ?? catalogRoles;
+  // An empty list means the catalog's own names, as in Rust's study_run.
+  const roles =
+    options.roles !== undefined && options.roles.length > 0
+      ? options.roles
+      : catalogRoles;
   if (roles.length !== catalogRoles.length) {
     throw new Error(
       `${d.name} reads ${catalogRoles.length} input(s) (${catalogRoles.join(', ')}), but ${roles.length} role name(s) were given`,
@@ -161,7 +165,13 @@ export function studyRun(
       if (ctx.params[key] !== undefined) call[key] = ctx.params[key];
     }
     catalogRoles.forEach((role, i) => {
-      call[role] = ctx.inputs[roles[i]!];
+      const column = ctx.inputs[roles[i]!];
+      if (column === undefined) {
+        throw new Error(
+          `${d.name}: the op has no input role '${roles[i]}' — the roles given to studyRun must be the op's own`,
+        );
+      }
+      call[role] = column;
     });
     if (d.anchor === 'session') {
       call['sessions'] = options.sessions;

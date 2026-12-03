@@ -304,3 +304,42 @@ fn study_run_refuses_a_role_list_of_the_wrong_length() {
         "atr reads 3 input(s) (high, low, close), but 1 role name(s) were given"
     );
 }
+
+#[test]
+fn study_run_refuses_a_session_study() {
+    let e = pond_process::study_run(descriptor("pivotPoints"), &[])
+        .err()
+        .unwrap();
+    assert_eq!(
+        e.message,
+        "pivotPoints needs sessions, which the Rust bridge does not take yet"
+    );
+}
+
+/// A role name the op does not declare is an error from the run, not a
+/// panic: the names came from the host.
+#[test]
+fn study_run_reports_a_role_the_op_does_not_declare() {
+    let d = descriptor("sma");
+    let run = pond_process::study_run(d, &["inptu"]).unwrap();
+    let def = pond_process::Def::op("avg", "own", "A typo.")
+        .param("period", pond_process::ParamDef::int(20.0).min(1.0))
+        .input("input")
+        .output("", "inherit");
+    let mut own = Registry::new();
+    own.define(def.run(move |ctx| run(ctx))).unwrap();
+    let mut host = Host::new(Arc::new(own), HashMap::new());
+    host.add("bars", input_series());
+    let spec = json!({ "op": "avg", "inputs": ["close"] });
+    let result = host.run(&json!({
+        "from": "bars",
+        "process": [spec.clone()],
+        "select": [{ "on": spec }],
+        "assemble": false,
+    }));
+    let text = format!("{result:?}");
+    assert!(
+        text.contains("sma: the op has no input role 'inptu'"),
+        "{text}"
+    );
+}

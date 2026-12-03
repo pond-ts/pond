@@ -129,7 +129,8 @@ fn thrown(e: pond_rs::PondError) -> ProcessError {
 /// `limit`). [`study_op`] is this code under the catalog's declaration.
 ///
 /// `roles` are the input role names the host declared, in the catalog's
-/// input order; empty means the catalog's own. The study is given every
+/// input order; empty means the catalog's own. A name the op does not
+/// declare is an error when the op runs. The study is given every
 /// catalog param the op's params carry, by the catalog's key, and its
 /// outputs come back in the catalog's order, so declare them in that order.
 /// Fails for a session study, which needs a calendar this port does not
@@ -172,8 +173,16 @@ fn run_study(
     // The bound series' key is shared, not copied: only the inputs are.
     let mut series = ctx.series.select(&[]).map_err(thrown)?;
     for (i, role) in d.inputs.iter().zip(roles) {
+        // Checked here rather than through `ctx.input`, which panics: the
+        // names came from the host, so a mismatch is an error to report.
+        let at = ctx.roles.iter().position(|r| r == role).ok_or_else(|| {
+            ProcessError::thrown(format!(
+                "{}: the op has no input role '{role}' — the roles given to study_run must be the op's own",
+                d.name
+            ))
+        })?;
         series = series
-            .with_column(Column::optional_raw(i.role, ctx.input(role).to_vec()))
+            .with_column(Column::optional_raw(i.role, ctx.inputs[at].to_vec()))
             .map_err(thrown)?;
     }
     let mut options = Map::new();
