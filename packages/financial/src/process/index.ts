@@ -117,6 +117,64 @@ function paramsOf(d: StudyDescriptor): Record<string, ParamDef> {
   return out;
 }
 
+/** Options for {@link studyRun}. */
+export interface StudyRunOptions extends StudyOpsOptions {
+  /**
+   * The input role names the host declared, in the catalog's input order
+   * (`['input']` for an `sma` declared with an `input` role). Defaults to
+   * the catalog's own (`column`, or `high`/`low`/`close`, …).
+   */
+  readonly roles?: readonly string[];
+}
+
+/**
+ * The code that runs one study, on its own, for a host that declares the
+ * op itself: its own output names and units, its own input role names, or
+ * a default for a param the bridge refuses to invent (`swingIndex`'s
+ * `limit`). {@link studyOp} is this code under the catalog's declaration.
+ *
+ * The study is given every catalog param the op's params carry, by the
+ * catalog's key, and its outputs come back in the catalog's order, so
+ * declare them in that order. Throws for a session study without
+ * `sessions`, and for a `roles` list of the wrong length.
+ */
+export function studyRun(
+  d: StudyDescriptor,
+  options: StudyRunOptions = {},
+): OpDef['run'] {
+  if (d.anchor === 'session' && options.sessions === undefined) {
+    throw new Error(
+      `${d.name} needs sessions — pass studyOp(d, { sessions: calendar })`,
+    );
+  }
+  const catalogRoles = d.inputs.map((i) => i.role);
+  const roles = options.roles ?? catalogRoles;
+  if (roles.length !== catalogRoles.length) {
+    throw new Error(
+      `${d.name} reads ${catalogRoles.length} input(s) (${catalogRoles.join(', ')}), but ${roles.length} role name(s) were given`,
+    );
+  }
+  const keys = Object.keys(d.params);
+  return (ctx: OpContext) => {
+    const call: Record<string, unknown> = {};
+    for (const key of keys) {
+      if (ctx.params[key] !== undefined) call[key] = ctx.params[key];
+    }
+    catalogRoles.forEach((role, i) => {
+      call[role] = ctx.inputs[roles[i]!];
+    });
+    if (d.anchor === 'session') {
+      call['sessions'] = options.sessions;
+      if (options.stamped !== undefined) call['stamped'] = options.stamped;
+    }
+    // Named by the spec id, which nothing on the series can already be.
+    call[d.naming.kind] = ctx.id;
+    const out = d.run(ctx.series, call);
+    if (d.naming.kind === 'output') return out.column(ctx.id);
+    return d.outputs.map((o) => out.column(`${ctx.id}${o.id}`));
+  };
+}
+
 /** One study as a process op. */
 export function studyOp(
   d: StudyDescriptor,
@@ -124,36 +182,17 @@ export function studyOp(
 ): OpDef {
   const unbridged = UNBRIDGED_STUDIES[d.name];
   if (unbridged !== undefined) throw new Error(`${d.name}: ${unbridged}`);
-  if (d.anchor === 'session' && options.sessions === undefined) {
-    throw new Error(
-      `${d.name} needs sessions — pass studyOp(d, { sessions: calendar })`,
-    );
-  }
-  const params = paramsOf(d);
-  const names = Object.keys(params);
+  const run = studyRun(d, options);
   return {
     name: d.name,
     family: d.family,
     summary: d.summary,
-    params,
+    params: paramsOf(d),
     inputs: d.inputs.map((i) => ({ role: i.role })),
     outputs: d.outputs.map(
       (o): OutputDef => ({ id: outletId(d, o), unit: o.unit }),
     ),
-    run: (ctx: OpContext) => {
-      const call: Record<string, unknown> = {};
-      for (const key of names) call[key] = ctx.params[key];
-      for (const input of d.inputs) call[input.role] = ctx.inputs[input.role];
-      if (d.anchor === 'session') {
-        call['sessions'] = options.sessions;
-        if (options.stamped !== undefined) call['stamped'] = options.stamped;
-      }
-      // Named by the spec id, which nothing on the series can already be.
-      call[d.naming.kind] = ctx.id;
-      const out = d.run(ctx.series, call);
-      if (d.naming.kind === 'output') return out.column(ctx.id);
-      return d.outputs.map((o) => out.column(`${ctx.id}${o.id}`));
-    },
+    run,
   };
 }
 

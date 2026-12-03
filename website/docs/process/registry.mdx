@@ -386,6 +386,15 @@ In Rust, `pond_process::study_ops()` gives the same steps, with the same
 ids, from pond-rs's own study catalog. It has no `sessions` option yet, so
 the two session studies are left out.
 
+To declare a study your own way (other input role names, output names or
+units, or a default for one of the three instrument settings above), write
+the declaration yourself and take only the code that runs it:
+`studyRun(descriptor, { roles })` in TypeScript, or
+`pond_process::study_run(descriptor, &roles)` in Rust. `roles` are your
+input role names, in the catalog's input order. The study is given every
+catalog param your declaration carries, and its outputs come back in the
+catalog's order, so declare them in that order.
+
 ## Describing the vocabulary
 
 `registry.describe()` returns per-op metadata (name, family, summary,

@@ -84,6 +84,17 @@ include new features and type-level changes; patch bumps are strictly additive.
 
 ### Added
 
+- **`studyRun` (`@pond-ts/financial/process`) and `study_run`
+  (`pond-process`, Rust): the code that runs a study, without its
+  declaration.** A host that declares a study op its own way (its own input
+  role names, output names or units, or a default for a setting the bridge
+  will not invent, such as `swingIndex`'s `limit`) can now run pond's study
+  code under it instead of copying it. `roles` gives the host's input role
+  names in the catalog's input order. `studyOp` and `study_op` are now this
+  code under the catalog's declaration, with no change to what they give.
+  Asked for by a consumer that keeps its own study declarations in both
+  languages.
+
 - **`pond-process` (Rust): joins.** The Rust port can now bind several
   sources behind one step, as `@pond-ts/process` does with
   `bind(record, { join })`: `BoundGraph::joined(sources, policy, …)`, or

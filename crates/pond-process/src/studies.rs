@@ -21,7 +21,7 @@ use pond_rs::financial::catalog::{
 };
 use serde_json::{Map, json};
 
-use crate::context::OpContext;
+use crate::context::{OpContext, RunFn};
 use crate::error::ProcessError;
 use crate::registry::{Def, ParamDef};
 
@@ -119,28 +119,67 @@ fn kept_params(d: &StudyDescriptor) -> Vec<(&'static str, ParamDef)> {
         .collect()
 }
 
-/// Runs one study on the op's inputs. The inputs become a series whose
-/// columns are named by role, so the study is told `"high": "high"`.
 fn thrown(e: pond_rs::PondError) -> ProcessError {
     ProcessError::thrown(e.to_string())
 }
 
+/// The code that runs one study, on its own, for a host that declares the
+/// op itself: its own output names and units, its own input role names, or
+/// a default for a param the bridge refuses to invent (`swingIndex`'s
+/// `limit`). [`study_op`] is this code under the catalog's declaration.
+///
+/// `roles` are the input role names the host declared, in the catalog's
+/// input order; empty means the catalog's own. The study is given every
+/// catalog param the op's params carry, by the catalog's key, and its
+/// outputs come back in the catalog's order, so declare them in that order.
+/// Fails for a session study, which needs a calendar this port does not
+/// take yet, and for a `roles` list of the wrong length.
+pub fn study_run(d: &'static StudyDescriptor, roles: &[&str]) -> Result<RunFn, ProcessError> {
+    if d.anchor == Some(StudyAnchor::Session) {
+        return Err(ProcessError::thrown(format!(
+            "{} needs sessions, which the Rust bridge does not take yet",
+            d.name
+        )));
+    }
+    let roles: Vec<String> = if roles.is_empty() {
+        d.inputs.iter().map(|i| i.role.to_string()).collect()
+    } else if roles.len() == d.inputs.len() {
+        roles.iter().map(|r| r.to_string()).collect()
+    } else {
+        return Err(ProcessError::thrown(format!(
+            "{} reads {} input(s) ({}), but {} role name(s) were given",
+            d.name,
+            d.inputs.len(),
+            d.inputs
+                .iter()
+                .map(|i| i.role)
+                .collect::<Vec<_>>()
+                .join(", "),
+            roles.len()
+        )));
+    };
+    Ok(std::sync::Arc::new(move |ctx| run_study(d, &roles, ctx)))
+}
+
+/// Runs one study on the op's inputs. The inputs become a series whose
+/// columns are named by the catalog's roles, so the study is told
+/// `"high": "high"` whatever the host called them.
 fn run_study(
     d: &'static StudyDescriptor,
-    keys: &[&'static str],
+    roles: &[String],
     ctx: &OpContext,
 ) -> Result<Vec<Vec<f64>>, ProcessError> {
     // The bound series' key is shared, not copied: only the inputs are.
     let mut series = ctx.series.select(&[]).map_err(thrown)?;
-    for i in d.inputs {
+    for (i, role) in d.inputs.iter().zip(roles) {
         series = series
-            .with_column(Column::optional_raw(i.role, ctx.input(i.role).to_vec()))
+            .with_column(Column::optional_raw(i.role, ctx.input(role).to_vec()))
             .map_err(thrown)?;
     }
     let mut options = Map::new();
-    for key in keys {
-        if let Some(v) = ctx.params.get(*key) {
-            options.insert((*key).into(), v.clone());
+    for p in d.params {
+        if let Some(v) = ctx.params.get(p.name) {
+            options.insert(p.name.into(), v.clone());
         }
     }
     for i in d.inputs {
@@ -188,7 +227,7 @@ pub fn study_op(d: &'static StudyDescriptor) -> Result<Def, ProcessError> {
         )));
     }
     let params = kept_params(d);
-    let keys: Vec<&'static str> = params.iter().map(|(k, _)| *k).collect();
+    let run = study_run(d, &[])?;
     let mut def = Def::op(d.name, d.family.as_str(), d.summary);
     for (key, p) in params {
         def = def.param(key, p);
@@ -199,7 +238,7 @@ pub fn study_op(d: &'static StudyDescriptor) -> Result<Def, ProcessError> {
     for o in d.outputs {
         def = def.output(outlet_id(d, o), o.unit.as_str());
     }
-    Ok(def.run(move |ctx| run_study(d, &keys, ctx)))
+    Ok(def.run(move |ctx| run(ctx)))
 }
 
 /// Every bridgeable study as an op, in catalog order: the same list

@@ -48,5 +48,5 @@ pub use registry::{
 pub use run::{RunResult, run};
 pub use slots::expand_slots;
 pub use source::{SourceRef, source_id};
-pub use studies::{UNBRIDGED_STUDIES, study_op, study_ops};
+pub use studies::{UNBRIDGED_STUDIES, study_op, study_ops, study_run};
 pub use summary_folds::summary_folds;

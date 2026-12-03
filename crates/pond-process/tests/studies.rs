@@ -188,3 +188,119 @@ fn runs_match_on(threads: usize) {
         "every other column has numbers to compare"
     );
 }
+
+fn input_series() -> Arc<TimeSeries> {
+    Arc::new(
+        TimeSeries::from_json_value(&fixture()["input"], &JsonOptions::default()).expect("input"),
+    )
+}
+
+/// The columns a one-step request hands back, as cells.
+fn columns_of(registry: Registry, spec: Value) -> Vec<Value> {
+    let mut host = Host::new(Arc::new(registry), HashMap::new());
+    host.add("bars", input_series());
+    let result = host
+        .run(&json!({
+            "from": "bars",
+            "process": [spec.clone()],
+            "select": [{ "on": spec }],
+            "assemble": false,
+        }))
+        .expect("run");
+    result
+        .columns
+        .unwrap()
+        .iter()
+        .map(|(_, c)| {
+            Value::Array(
+                c.iter()
+                    .map(|v| if v.is_finite() { json!(v) } else { Value::Null })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn descriptor(name: &str) -> &'static pond_rs::financial::catalog::StudyDescriptor {
+    pond_rs::financial::catalog::STUDIES
+        .iter()
+        .find(|d| d.name == name)
+        .unwrap()
+}
+
+/// A host's own declaration (another name, role and output names) runs
+/// the same study code and gives what the bridge gives.
+#[test]
+fn study_run_takes_the_hosts_own_names() {
+    let d = descriptor("bollinger");
+    let run = pond_process::study_run(d, &["input"]).unwrap();
+    let mut def = pond_process::Def::op("bands", "own", "Bollinger, our way.")
+        .param("period", pond_process::ParamDef::int(20.0).min(1.0))
+        .param("stdDev", pond_process::ParamDef::num(2.0).min(0.0))
+        .input("input");
+    for o in d.outputs {
+        def = def.output(if o.id.is_empty() { "Value" } else { o.id }, "inherit");
+    }
+    let mut own = Registry::new();
+    own.define(def.run(move |ctx| run(ctx))).unwrap();
+    let mut bridged = Registry::new();
+    bridged.define(pond_process::study_op(d).unwrap()).unwrap();
+    let got = columns_of(own, json!({ "op": "bands", "inputs": ["close"] }));
+    let want = columns_of(bridged, json!({ "op": "bollinger", "inputs": ["close"] }));
+    assert_eq!(got.len(), d.outputs.len());
+    assert_eq!(got, want);
+}
+
+/// A study the bridge refuses runs once the host gives its setting a
+/// default, and matches the study called directly.
+#[test]
+fn study_run_runs_a_study_the_bridge_refuses() {
+    let d = descriptor("swingIndex");
+    let limit = d
+        .params
+        .iter()
+        .find(|p| p.name == "limit")
+        .and_then(|p| match p.kind {
+            pond_rs::financial::catalog::ParamKind::Number { example, .. } => example,
+            _ => None,
+        })
+        .expect("an example limit");
+    let run = pond_process::study_run(d, &[]).unwrap();
+    let mut def = pond_process::Def::op("swingIndex", "own", "Swing index, our limit.")
+        .param("limit", pond_process::ParamDef::num(limit).min(0.0));
+    for i in d.inputs {
+        def = def.input(i.role);
+    }
+    def = def.output("", "inherit");
+    let mut own = Registry::new();
+    own.define(def.run(move |ctx| run(ctx))).unwrap();
+    let inputs: Vec<&str> = d.inputs.iter().map(|i| i.default.unwrap()).collect();
+    let got = columns_of(own, json!({ "op": "swingIndex", "inputs": inputs }));
+
+    let mut options = Map::new();
+    options.insert("limit".into(), json!(limit));
+    options.insert("output".into(), json!("si"));
+    let direct = d.run(&input_series(), &options).unwrap();
+    let want: Vec<Value> = direct
+        .column("si")
+        .unwrap()
+        .numbers()
+        .unwrap()
+        .values()
+        .iter()
+        .map(|v| if v.is_finite() { json!(v) } else { Value::Null })
+        .collect();
+    assert_eq!(got, vec![Value::Array(want)]);
+    assert!(got[0].as_array().unwrap().iter().any(|v| !v.is_null()));
+}
+
+#[test]
+fn study_run_refuses_a_role_list_of_the_wrong_length() {
+    let e = pond_process::study_run(descriptor("atr"), &["x"])
+        .err()
+        .unwrap();
+    assert_eq!(
+        e.message,
+        "atr reads 3 input(s) (high, low, close), but 1 role name(s) were given"
+    );
+}
