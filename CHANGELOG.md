@@ -95,6 +95,14 @@ include new features and type-level changes; patch bumps are strictly additive.
   steps that read that source, unless the aligned timestamps moved. Asked
   for by a consumer moving its processing into a Rust desktop backend.
 
+### Changed
+
+- **`pond-process` (Rust): `BoundGraph::set_source` returns `Result`.** On a
+  joined graph it refuses and says to name the source
+  (`set_joined_source(key, series)`), as `setSource` does in TypeScript;
+  on a plain graph it always succeeds. `Host::add` given the id of a joined
+  dataset replaces it with a plain one.
+
 - **`@pond-ts/process`: `keepNames` on a join.** `bind({ price, SPY },
   { registry, join: { how: 'asof', base: 'price', keepNames: 'price' } })`
   leaves `price`'s columns under their own names (`close`, not

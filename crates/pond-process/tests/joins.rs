@@ -202,3 +202,73 @@ fn a_plain_dataset_can_replace_a_joined_one() {
     assert!(result.skipped.is_empty());
     assert!(host.graph_for("j").unwrap().join().is_none());
 }
+
+#[test]
+fn a_nested_step_over_the_untouched_source_stays_warm() {
+    let (registry, runs) = counting();
+    let mut host = Host::new(registry, HashMap::new());
+    let price = series("price", &[0, 1, 2, 3], 100.0);
+    let policy = JoinPolicy::asof("price").keep_names("price");
+    host.add_joined(
+        "j",
+        vec![
+            ("price".into(), price.clone()),
+            ("SPY".into(), series("SPY", &[1, 3], 400.0)),
+        ],
+        policy.clone(),
+    )
+    .unwrap();
+    let inner = json!({ "op": "copy", "inputs": ["close"] });
+    let outer = json!({ "op": "copy", "inputs": [inner] });
+    let req = json!({
+        "from": "j",
+        "process": [outer.clone()],
+        "select": [{ "on": outer }],
+        "assemble": false,
+    });
+    host.run(&req).unwrap();
+    host.add_joined(
+        "j",
+        vec![
+            ("price".into(), price),
+            ("SPY".into(), series("SPY", &[1, 2, 3], 500.0)),
+        ],
+        policy,
+    )
+    .unwrap();
+    host.run(&req).unwrap();
+    assert_eq!(count(&runs, "close"), 1);
+    assert_eq!(count(&runs, "p1:copy(close;)"), 1);
+}
+
+/// A byte budget that drops every step: each run recomputes from scratch
+/// and still gives what a fresh host gives.
+#[test]
+fn eviction_in_a_joined_graph_gives_fresh_answers() {
+    let sources = |spy: f64| {
+        vec![
+            ("price".into(), series("price", &[0, 1, 2, 3], 100.0)),
+            ("SPY".into(), series("SPY", &[1, 3], spy)),
+        ]
+    };
+    let policy = JoinPolicy::asof("price").keep_names("price");
+    let mut req = request(&["close", "SPY:close"]);
+    req["from"] = json!("j");
+    let (registry, _) = counting();
+    let mut tight = Host::new(registry.clone(), HashMap::new()).with_budget_bytes(0);
+    tight
+        .add_joined("j", sources(400.0), policy.clone())
+        .unwrap();
+    tight.run(&req).unwrap();
+    assert!(tight.graph_for("j").unwrap().evictions() > 0);
+    tight
+        .add_joined("j", sources(500.0), policy.clone())
+        .unwrap();
+    let got = tight.run(&req).unwrap().columns;
+    let mut fresh = Host::new(registry, HashMap::new());
+    fresh.add_joined("j", sources(500.0), policy).unwrap();
+    let want = fresh.run(&req).unwrap().columns;
+    assert!(got.as_ref().is_some_and(|c| c.len() == 2));
+    let text = |c: Option<Vec<(String, Arc<Vec<f64>>)>>| format!("{c:?}");
+    assert_eq!(text(got), text(want));
+}

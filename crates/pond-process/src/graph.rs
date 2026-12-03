@@ -443,6 +443,7 @@ impl BoundGraph {
         }
         let answer = match self.nodes.get(id) {
             Some(node) => match &node.state {
+                State::Done { .. } if node.checked == self.touched => false,
                 State::Done { seen, .. } => {
                     node.bound.iter().any(|b| match &b.nested {
                         Some((up, _)) => self.needs_compute_in(up, memo),
@@ -788,12 +789,13 @@ impl BoundGraph {
                     node.kept = Some(held.clone());
                 }
                 node.version = version;
-                node.checked = self.touched;
                 node.state = State::Done {
                     seen: seen.clone(),
                     result,
                 };
                 self.prepared.insert(id.clone(), ms);
+                // What it read was current too; a pull of it stops here.
+                self.mark_checked(id);
             }
         }
     }
@@ -804,12 +806,13 @@ impl BoundGraph {
         let node = self.nodes.get(id).ok_or_else(|| {
             ProcessError::new(ErrorKind::Process, format!("'{id}' is not in this plan"))
         })?;
+        // Brought up to date since the last new data: nothing it reads can
+        // have moved. Checking this first keeps a pull linear in the steps
+        // it reads, however many of them share an input.
         if let State::Done { result, .. } = &node.state
-            && !self.needs_compute(id)
+            && node.checked == self.touched
         {
-            let result = result.clone();
-            self.mark_checked(id);
-            return result;
+            return result.clone();
         }
         let bound = node.bound.clone();
         // Upstream first. A failure there leaves this node as it was.
@@ -837,7 +840,7 @@ impl BoundGraph {
             && *before == seen
         {
             let result = result.clone();
-            self.mark_checked(id);
+            self.nodes.get_mut(id).expect("still compiled").checked = self.touched;
             return result;
         }
         let result = compute(node, &inputs, &self.series).map(Arc::new);
@@ -857,12 +860,16 @@ impl BoundGraph {
     }
 
     /// Records a node, and everything it reads, as up to date with the
-    /// latest data.
+    /// latest data. A node already recorded has its inputs recorded too:
+    /// every path that sets `checked` keeps that true.
     fn mark_checked(&mut self, id: &str) {
         let touched = self.touched;
         let Some(node) = self.nodes.get_mut(id) else {
             return;
         };
+        if node.checked == touched {
+            return;
+        }
         node.checked = touched;
         let ups: Vec<String> = node
             .bound

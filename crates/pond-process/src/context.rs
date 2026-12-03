@@ -27,7 +27,10 @@ pub struct OpContext<'a> {
     pub id: &'a str,
     /// The row times (milliseconds since 1970, UTC).
     pub times: &'a [i64],
-    /// The bound data, whose key an op can share rather than copy.
+    /// The bound data, whose key an op can share rather than copy. An op
+    /// reads values only through its declared inputs: in a joined graph a
+    /// new series for one source does not recompute an op that never named
+    /// that source's columns, so a column read from here could be stale.
     pub series: &'a TimeSeries,
 }
 
