@@ -87,12 +87,45 @@ function empty() {
   return { name: 'empty', schema, rows: [] };
 }
 
+/**
+ * A second instrument on the same days, missing some of them (a halt, a
+ * holiday elsewhere) and starting two days late: what a join must line up.
+ * `variant` 2 moves its values but not its days; 3 fills one missing day.
+ */
+function sparse(variant) {
+  const close = walk(60, variant === 2 ? 31 : 17, 400, 300);
+  const missing = variant === 3 ? [9, 30] : [9, 21, 30];
+  const rows = [];
+  for (let i = 2; i < 60; i += 1) {
+    if (missing.includes(i)) continue;
+    rows.push([T0 + i * DAY, i === 40 ? null : close[i], null, null]);
+  }
+  return { name: 'sparse', schema, rows };
+}
+
+/** One timestamp twice: no single partner in an inner join. */
+function repeats() {
+  return {
+    name: 'repeats',
+    schema,
+    rows: [
+      [T0, 1, null, null],
+      [T0 + DAY, 2, null, null],
+      [T0 + DAY, 3, null, null],
+    ],
+  };
+}
+
 const INPUTS = {
   daily: daily(1),
   daily2: daily(2),
   intraday: intraday(),
   gappy: gappy(),
   empty: empty(),
+  sparse: sparse(1),
+  sparse2: sparse(2),
+  sparse3: sparse(3),
+  repeats: repeats(),
 };
 
 // ── fixture-only ops ──────────────────────────────────────────────────
@@ -1056,6 +1089,182 @@ const SOURCE_REFS = [
 // ── runner ────────────────────────────────────────────────────────────
 
 /** A thrown error as data. */
+// ── joins ─────────────────────────────────────────────────────────────
+
+/** Steps over a pair: a cross-source spread, one-source steps, folds. */
+const pairRequest = (price, other) => ({
+  from: 'j',
+  nodes: {
+    spread: { op: 'subtract', in: [price, other] },
+    ratio: { op: 'divide', in: [price, other] },
+    mine: { op: 'scale', in: [price], params: { factor: 2 } },
+    theirs: { op: 'shift', in: [other], params: { periods: 1 } },
+    lastSpread: { op: 'last', in: ['spread'] },
+    lastMine: { op: 'last', in: ['mine'] },
+    lastTheirs: { op: 'last', in: [other] },
+    cnt: { op: 'count', in: [other] },
+  },
+  outputs: {
+    spread: { on: 'spread' },
+    mine: { on: 'mine' },
+    theirs: { on: 'theirs' },
+    lastSpread: { on: 'lastSpread' },
+    lastMine: { on: 'lastMine' },
+    lastTheirs: { on: 'lastTheirs' },
+    cnt: { on: 'cnt' },
+  },
+  onError: 'collect',
+  assemble: false,
+});
+
+/**
+ * Joined bindings: `bind(sources, { join })`, then steps — `{ info }` (the
+ * join id and columns), `{ run }`, or `{ setSource, input }` (one source
+ * replaced). A case whose bind throws records the error and has no steps.
+ */
+function joinCases() {
+  const kept = pairRequest('close', 'SPY:close');
+  return [
+    {
+      name: 'as-of on the main source, its names kept',
+      sources: { price: 'daily', SPY: 'sparse' },
+      join: { how: 'asof', base: 'price', keepNames: 'price' },
+      units: { close: 'USD' },
+      steps: [
+        { info: true },
+        { run: kept },
+        // Warm.
+        { run: kept },
+        // New values in the other leg on the same days: only what reads
+        // it recomputes.
+        { setSource: 'SPY', input: 'sparse2' },
+        { run: kept },
+        // The other leg fills a day: an as-of join's keys are the base's,
+        // so they do not move.
+        { setSource: 'SPY', input: 'sparse3' },
+        { run: kept },
+        // The kept leg moves: everything reading it recomputes.
+        { setSource: 'price', input: 'daily2' },
+        { run: kept },
+        // A name that only the qualified form has.
+        {
+          run: {
+            from: 'j',
+            nodes: { x: { op: 'scale', in: ['price:close'] } },
+            outputs: { x: { on: 'x' } },
+            onError: 'collect',
+            assemble: false,
+          },
+        },
+      ],
+    },
+    {
+      name: 'as-of on the sparse source, every name qualified',
+      sources: { price: 'daily', SPY: 'sparse' },
+      join: { how: 'asof', base: 'SPY' },
+      steps: [
+        { info: true },
+        { run: pairRequest('price:close', 'SPY:close') },
+        // The base gains a day: the keys move, so everything recomputes.
+        { setSource: 'SPY', input: 'sparse3' },
+        { run: pairRequest('price:close', 'SPY:close') },
+        // Unqualified names are not columns here.
+        { run: pairRequest('close', 'SPY:close') },
+      ],
+    },
+    {
+      name: 'inner, sparse source keeps its names',
+      sources: { price: 'daily', SPY: 'sparse' },
+      join: { how: 'inner', keepNames: 'SPY' },
+      steps: [
+        { info: true },
+        { run: pairRequest('price:close', 'close') },
+        { setSource: 'price', input: 'daily2' },
+        { run: pairRequest('price:close', 'close') },
+        { setSource: 'SPY', input: 'sparse3' },
+        { run: pairRequest('price:close', 'close') },
+        { setSource: 'SPY', input: 'repeats' },
+        { run: pairRequest('price:close', 'close') },
+        // Back to good data: the graph recovers.
+        { setSource: 'SPY', input: 'sparse' },
+        { run: pairRequest('price:close', 'close') },
+      ],
+    },
+    {
+      name: 'three sources, the base last in key order',
+      sources: { a: 'gappy', b: 'sparse', z: 'daily' },
+      join: { how: 'asof', base: 'z' },
+      steps: [
+        { info: true },
+        { run: pairRequest('z:close', 'a:close') },
+        { run: pairRequest('b:close', 'a:close') },
+      ],
+    },
+    {
+      name: 'inner refuses a repeated timestamp',
+      sources: { price: 'daily', R: 'repeats' },
+      join: { how: 'inner' },
+      steps: [{ info: true }, { run: pairRequest('price:close', 'R:close') }],
+    },
+    {
+      name: 'as-of base that is not a source',
+      sources: { price: 'daily', SPY: 'sparse' },
+      join: { how: 'asof', base: 'QQQ' },
+    },
+    {
+      name: 'keepNames that is not a source',
+      sources: { price: 'daily', SPY: 'sparse' },
+      join: { how: 'asof', base: 'price', keepNames: 'QQQ' },
+    },
+    {
+      name: 'a binding key with the separator in it',
+      sources: { 'a:b': 'daily', SPY: 'sparse' },
+      join: { how: 'inner' },
+    },
+  ];
+}
+
+function runJoinCase(pond, proc, c) {
+  const { all } = registries(proc, pond);
+  const series = (name) => pond.TimeSeries.fromJSON(INPUTS[name]);
+  let graph;
+  try {
+    graph = proc.bind(
+      Object.fromEntries(
+        Object.entries(c.sources).map(([k, v]) => [k, series(v)]),
+      ),
+      {
+        registry: all,
+        join: c.join,
+        ...(c.units !== undefined && { units: c.units }),
+      },
+    );
+  } catch (e) {
+    return { ...c, error: caught(e), results: [] };
+  }
+  const results = [];
+  for (const step of c.steps ?? []) {
+    try {
+      if (step.info !== undefined) {
+        results.push({
+          id: graph.join.id,
+          sources: graph.join.sources,
+          columns: graph.series.schema.slice(1).map((d) => d.name),
+          rows: graph.series.length,
+        });
+      } else if (step.setSource !== undefined) {
+        graph.setSource(step.setSource, series(step.input));
+        results.push(null);
+      } else {
+        results.push({ result: response(proc, proc.run(graph, step.run)) });
+      }
+    } catch (e) {
+      results.push({ error: caught(e) });
+    }
+  }
+  return { ...c, results };
+}
+
 function caught(e) {
   return {
     code: e?.code ?? null,
@@ -1194,6 +1403,7 @@ export async function buildFixture(pond, proc) {
         }
       }),
       sessions: sessionsOut,
+      joins: joinCases().map((c) => runJoinCase(pond, proc, c)),
     }),
   );
 }

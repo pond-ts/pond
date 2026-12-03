@@ -103,6 +103,7 @@ fn normalize(graph: &BoundGraph, request: &Value) -> Result<Normalized> {
             "'nodes' must be an object of named slots",
         ));
     };
+    graph.check()?;
     let expanded = expand_slots(nodes, graph.columns())?;
     let mut slot_of = HashMap::new();
     for (slot, spec) in &expanded {

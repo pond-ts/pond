@@ -165,6 +165,16 @@ fn day_text(ms: i64) -> String {
     format!("{}-{m:02}-{d:02}", year_text(y))
 }
 
+/// `new Date(ms).toISOString()`, milliseconds always written.
+pub(crate) fn iso_string(ms: i64) -> String {
+    let text = instant_text(ms);
+    if ms.rem_euclid(1000) == 0 {
+        format!("{}.000Z", &text[..text.len() - 1])
+    } else {
+        text
+    }
+}
+
 /// `toISOString()` without a `.000` millisecond part.
 fn instant_text(ms: i64) -> String {
     let day = ms.div_euclid(DAY_MS);

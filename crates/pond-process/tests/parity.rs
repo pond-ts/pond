@@ -522,3 +522,111 @@ fn required_history_refuses_a_bad_lookback() {
         assert_eq!(err.name(), "ProcessError");
     }
 }
+
+/// A fixture join policy as the Rust type.
+fn policy_of(v: &Value) -> pond_process::JoinPolicy {
+    let how = match v["how"].as_str() {
+        Some("asof") => pond_process::JoinHow::Asof {
+            base: v["base"].as_str().unwrap().to_string(),
+        },
+        _ => pond_process::JoinHow::Inner,
+    };
+    pond_process::JoinPolicy {
+        how,
+        keep_names: v.get("keepNames").and_then(Value::as_str).map(String::from),
+    }
+}
+
+fn run_join_case(case: &Value, threads: usize) -> (Value, Vec<Value>) {
+    let units: HashMap<String, String> = case
+        .get("units")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .map(|(k, v)| (k.clone(), v.as_str().unwrap().into()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut host = Host::new(Arc::new(registry("all")), units)
+        .with_threads(threads)
+        .with_parallel_min_rows(0);
+    let policy = policy_of(&case["join"]);
+    let mut sources: Vec<(String, Arc<TimeSeries>)> = case["sources"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.clone(), input(v.as_str().unwrap())))
+        .collect();
+    if let Err(e) = host.add_joined("j", sources.clone(), policy.clone()) {
+        return (caught(&e), vec![]);
+    }
+    let mut results = vec![];
+    for step in case["steps"].as_array().into_iter().flatten() {
+        let result = if step.get("info").is_some() {
+            let graph = host.graph_for("j").unwrap();
+            match graph.check() {
+                Err(e) => json!({ "error": caught(&e) }),
+                Ok(()) => {
+                    let join = graph.join().unwrap();
+                    json!({
+                        "id": join.id,
+                        "sources": join.sources,
+                        "columns": graph.columns(),
+                        "rows": graph.series().len(),
+                    })
+                }
+            }
+        } else if let Some(key) = step.get("setSource").and_then(Value::as_str) {
+            let at = sources.iter().position(|(k, _)| k == key).unwrap();
+            sources[at].1 = input(step["input"].as_str().unwrap());
+            match host.add_joined("j", sources.clone(), policy.clone()) {
+                Ok(_) => Value::Null,
+                Err(e) => json!({ "error": caught(&e) }),
+            }
+        } else {
+            match host.run(&step["run"]) {
+                Ok(r) => json!({ "result": response(&r) }),
+                Err(e) => json!({ "error": caught(&e) }),
+            }
+        };
+        results.push(result);
+    }
+    (Value::Null, results)
+}
+
+/// Joined bindings answer as `bind(sources, { join })` does: the same
+/// ids, columns, values, errors, and which nodes a new source leaves
+/// cached.
+#[test]
+fn joins_match() {
+    for threads in [1, 4] {
+        let mut failures = vec![];
+        for case in fixture()["joins"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let (error, got) = run_join_case(case, threads);
+            let want_error = case.get("error").cloned().unwrap_or(Value::Null);
+            if norm(&error) != norm(&want_error) {
+                failures.push(format!(
+                    "{name}: bind\n  want: {want_error}\n  got:  {error}"
+                ));
+            }
+            let want = case["results"].as_array().unwrap();
+            assert_eq!(got.len(), want.len(), "{name}: step count");
+            for (i, (g, w)) in got.iter().zip(want).enumerate() {
+                let (got_text, want_text) = (norm(g).to_string(), norm(w).to_string());
+                if got_text != want_text {
+                    failures.push(format!(
+                        "{name}, step {i} ({threads} threads):\n  step: {}\n  want: {}\n  got:  {}",
+                        case["steps"][i], w, g
+                    ));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} steps differ:\n{}",
+            failures.len(),
+            failures.join("\n\n")
+        );
+    }
+}

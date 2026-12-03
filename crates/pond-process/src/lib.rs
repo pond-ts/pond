@@ -11,7 +11,8 @@
 //! registries, param checks, spec ids, lineage text, the basic ops, the
 //! standard and summary folds, the run engine (nested and slot requests,
 //! every error policy), the long-lived [`Host`] with async sources, and the
-//! finance studies ([`study_ops`]). Not yet: joins.
+//! finance studies ([`study_ops`]), and joins: several sources behind one
+//! node, inner or as-of ([`BoundGraph::joined`], [`Host::add_joined`]).
 
 pub mod basic_ops;
 pub mod context;
@@ -21,6 +22,7 @@ pub mod graph;
 pub mod history;
 pub mod host;
 pub mod identity;
+pub mod join;
 pub(crate) mod js;
 pub mod registry;
 pub mod run;
@@ -39,6 +41,7 @@ pub use host::{
     DatasetInfo, Host, LoadFn, LoadFuture, LoadedSource, PARALLEL_MIN_ROWS, SourceRegistry,
 };
 pub use identity::{explain, spec_id};
+pub use join::{JoinHow, JoinInfo, JoinPolicy, SOURCE_SEPARATOR, join_id};
 pub use registry::{
     Def, InputDef, Label, LookbackFn, OutputDef, ParamDef, Params, Registry, Shape,
 };

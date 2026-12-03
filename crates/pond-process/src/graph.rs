@@ -2,9 +2,14 @@
 //! against it, each node's value kept until the data changes or the byte
 //! budget drops it.
 //!
-//! Differences from `@pond-ts/process`, none of which change an answer:
-//! no joins (several sources behind one node), and no ranged recompute
-//! (`setSourceFrom` / `runRange`); a data change recomputes whole.
+//! A graph may also be several sources behind one join node
+//! ([`BoundGraph::joined`], `join.rs`): it then reads the join's aligned
+//! series, and a new series for one source recomputes only the nodes that
+//! read that source (or every node, when the aligned timestamps moved).
+//!
+//! One difference from `@pond-ts/process`, which does not change an
+//! answer: no ranged recompute (`setSourceFrom` / `runRange`); a data
+//! change recomputes whole.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -15,6 +20,10 @@ use serde_json::Value;
 use crate::context::OpContext;
 use crate::error::{ErrorKind, ProcessError, Result};
 use crate::identity::{is_picked, spec_id, spec_of};
+use crate::join::{
+    JoinInfo, JoinPolicy, SOURCE_SEPARATOR, align, assemble_joined, check_join, check_source,
+    join_id,
+};
 use crate::registry::{Def, Params, Registry};
 
 /// What a computed node holds.
@@ -40,11 +49,13 @@ struct Bound {
 enum State {
     /// Never computed.
     Fresh,
-    /// Computed (or failed) against data generation `gen`. A failure is
-    /// kept and handed back until the data changes, as a pond node keeps
-    /// its error.
+    /// Computed (or failed) against what it read then: the key stamp,
+    /// then per input the stamp of the source a raw column comes from or
+    /// the version of the upstream node ([`BoundGraph::seen`]). A failure
+    /// is kept and handed back until something it reads changes, as a
+    /// pond node keeps its error.
     Done {
-        generation: u64,
+        seen: Vec<u64>,
         result: std::result::Result<Arc<Held>, ProcessError>,
     },
 }
@@ -61,6 +72,10 @@ pub(crate) struct Compiled {
     upstream: Vec<String>,
     dependents: HashSet<String>,
     state: State,
+    /// Changes each time the node computes, so a node reading it can tell.
+    version: u64,
+    /// `touched` when the node was last brought up to date.
+    checked: u64,
     /// The last value computed successfully; what the byte budget counts.
     kept: Option<Arc<Held>>,
 }
@@ -98,10 +113,29 @@ pub struct BoundGraph {
     /// the run reports them as computed (not cached) with their own time.
     prepared: HashMap<String, f64>,
     series: Arc<TimeSeries>,
+    /// The join, for a graph over several sources.
+    join: Option<JoinInfo>,
+    /// A joined graph's sources, sorted by key; empty otherwise.
+    sources: Vec<(String, Arc<TimeSeries>)>,
+    /// The aligned timestamps the join last produced.
+    joined_keys: Vec<i64>,
+    /// Per source, bumped when its aligned columns changed. A single
+    /// source graph has none: every raw column reads `generation`.
+    stamps: HashMap<String, u64>,
+    /// Where node versions come from, so no two computes share one.
+    versions: u64,
+    /// Bumped by every new series. A node pulled since reports itself
+    /// cached, even when a joined source it does not read moved (its
+    /// value is then handed back without computing), as in TypeScript.
+    touched: u64,
+    /// Why a joined graph's sources cannot be aligned now.
+    broken: Option<ProcessError>,
     columns: Vec<String>,
     /// How each raw column is read: a number column in place, anything
     /// else converted once (`numbers_of`).
     raw: HashMap<String, Raw>,
+    /// Bumped when the data's timestamps may have moved: every new series
+    /// for a single-source graph, and a join whose aligned keys changed.
     generation: u64,
     nodes: HashMap<String, Compiled>,
     /// Compile order, for `ids`.
@@ -150,6 +184,13 @@ impl BoundGraph {
             widest_wave: 0,
             prepared: HashMap::new(),
             series: series.clone(),
+            join: None,
+            sources: vec![],
+            joined_keys: vec![],
+            stamps: HashMap::new(),
+            versions: 0,
+            touched: 0,
+            broken: None,
             columns: vec![],
             raw: HashMap::new(),
             generation: 0,
@@ -184,10 +225,165 @@ impl BoundGraph {
         self.series = series;
     }
 
-    /// Replaces the data. Every node recomputes on its next pull.
-    pub fn set_source(&mut self, series: Arc<TimeSeries>) {
+    /// Binds several sources behind one join node (`bind(record, { join })`
+    /// in `@pond-ts/process`). The graph reads one aligned series whose
+    /// columns are `KEY:column`, or the plain name for the source
+    /// `policy.keep_names` names. The order `sources` come in does not
+    /// matter.
+    pub fn joined(
+        sources: Vec<(String, Arc<TimeSeries>)>,
+        policy: JoinPolicy,
+        registry: Arc<Registry>,
+        units: Arc<HashMap<String, String>>,
+        budget_bytes: Option<usize>,
+    ) -> Result<Self> {
+        check_join(&sources, &policy)?;
+        let mut sources = sources;
+        sources.sort_by(|a, b| crate::js::utf16_cmp(&a.0, &b.0));
+        let names: Vec<String> = sources.iter().map(|(k, _)| k.clone()).collect();
+        let info = JoinInfo {
+            id: join_id(&names, &policy),
+            policy,
+            sources: names,
+        };
+        let empty = TimeSeries::new(info.id.clone(), vec![], vec![])
+            .map_err(|e| ProcessError::new(ErrorKind::Process, e.to_string()))?;
+        let mut graph = BoundGraph::new(Arc::new(empty), registry, units, budget_bytes);
+        graph.stamps = info.sources.iter().map(|k| (k.clone(), 0)).collect();
+        graph.sources = sources;
+        graph.join = Some(info);
+        graph.realign(None);
+        Ok(graph)
+    }
+
+    /// Lines a joined graph's sources up again after `changed` (or all of
+    /// them) moved. Sources that cannot be aligned (an inner join over a
+    /// repeated timestamp) leave the graph refusing every run until a new
+    /// series fixes them, as `@pond-ts/process` throws on each read.
+    fn realign(&mut self, changed: Option<&str>) {
+        let join = self.join.as_ref().expect("a joined graph");
+        let built = align(&self.sources, &join.policy).and_then(|alignment| {
+            let series = assemble_joined(
+                &self.sources,
+                &alignment,
+                &join.id,
+                join.policy.keep_names.as_deref(),
+            )?;
+            Ok((alignment.keys, series))
+        });
+        let everything = match (&built, changed) {
+            (Ok((keys, _)), Some(_)) => self.broken.is_some() || *keys != self.joined_keys,
+            _ => true,
+        };
+        if everything {
+            self.generation += 1;
+            for stamp in self.stamps.values_mut() {
+                *stamp += 1;
+            }
+        } else if let Some(key) = changed {
+            *self.stamps.entry(key.to_string()).or_default() += 1;
+        }
+        match built {
+            Ok((keys, series)) => {
+                self.broken = None;
+                self.joined_keys = keys;
+                self.load(Arc::new(series));
+            }
+            Err(e) => self.broken = Some(e),
+        }
+    }
+
+    /// `Err` while a joined graph's sources cannot be aligned: every run
+    /// fails with it until a new series fixes them.
+    pub fn check(&self) -> Result<()> {
+        match &self.broken {
+            Some(e) => Err(e.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// The join, for a graph over several sources.
+    pub fn join(&self) -> Option<&JoinInfo> {
+        self.join.as_ref()
+    }
+
+    /// Replaces the data. Every node recomputes on its next pull. A joined
+    /// graph refuses: name the source with [`BoundGraph::set_joined_source`].
+    pub fn set_source(&mut self, series: Arc<TimeSeries>) -> Result<()> {
+        if let Some(join) = &self.join {
+            return Err(ProcessError::new(
+                ErrorKind::Process,
+                format!(
+                    "this binding joins {} — name the source: setSource(key, series)",
+                    quoted(&join.sources)
+                ),
+            ));
+        }
         self.load(series);
         self.generation += 1;
+        self.touched += 1;
+        Ok(())
+    }
+
+    /// Replaces one source of a joined graph. Only the nodes reading that
+    /// source recompute, unless the aligned timestamps moved, which every
+    /// node reads.
+    pub fn set_joined_source(&mut self, key: &str, series: Arc<TimeSeries>) -> Result<()> {
+        let Some(join) = &self.join else {
+            return Err(ProcessError::new(
+                ErrorKind::Process,
+                format!(
+                    "setSource('{key}', …) names a source, but this binding has one — pass the series alone"
+                ),
+            ));
+        };
+        let Some(at) = self.sources.iter().position(|(k, _)| k == key) else {
+            return Err(ProcessError::new(
+                ErrorKind::Process,
+                format!(
+                    "'{key}' is not a source of this binding — sources are {}",
+                    quoted(&join.sources)
+                ),
+            ));
+        };
+        check_source(key, &series)?;
+        if Arc::ptr_eq(&self.sources[at].1, &series) {
+            return Ok(());
+        }
+        self.sources[at].1 = series;
+        self.touched += 1;
+        self.realign(Some(key));
+        Ok(())
+    }
+
+    /// The change stamp of the source a raw column comes from.
+    fn stamp_of(&self, column: &str) -> u64 {
+        let Some(join) = &self.join else {
+            return self.generation;
+        };
+        // A plain name in a joined graph is a kept name: its source is the
+        // kept one.
+        let source = match column.find(SOURCE_SEPARATOR) {
+            Some(at) => &column[..at],
+            None => join.policy.keep_names.as_deref().unwrap_or(column),
+        };
+        self.stamps.get(source).copied().unwrap_or(self.generation)
+    }
+
+    /// What a node reads now: the key stamp, then per input its source's
+    /// stamp or its upstream node's version.
+    fn seen(&self, node: &Compiled) -> Vec<u64> {
+        std::iter::once(self.generation)
+            .chain(node.bound.iter().map(|b| match &b.nested {
+                None => self.stamp_of(&b.column),
+                Some((up, _)) => self.nodes.get(up).map_or(u64::MAX, |u| u.version),
+            }))
+            .collect()
+    }
+
+    fn next_version(&mut self) -> u64 {
+        self.versions += 1;
+        self.versions
     }
 
     /// The bound data.
@@ -223,12 +419,42 @@ impl BoundGraph {
         self.nodes.get(id)
     }
 
-    /// Whether a node will recompute on its next pull.
+    /// Whether a node's next pull is not served from cache, as a run
+    /// reports it: never pulled, or new data arrived since (whether or not
+    /// it changed what this node reads).
     pub(crate) fn is_dirty(&self, id: &str) -> bool {
-        match self.nodes.get(id).map(|c| &c.state) {
-            Some(State::Done { generation, .. }) => *generation != self.generation,
-            _ => true,
+        match self.nodes.get(id) {
+            Some(node) => !matches!(node.state, State::Done { .. }) || node.checked != self.touched,
+            None => true,
         }
+    }
+
+    /// Whether a node will compute on its next pull: something it reads
+    /// changed, or will once its upstream computes.
+    fn needs_compute(&self, id: &str) -> bool {
+        self.needs_compute_in(id, &mut HashMap::new())
+    }
+
+    /// [`BoundGraph::needs_compute`], remembering each node's answer so a
+    /// step read by many others is checked once.
+    fn needs_compute_in(&self, id: &str, memo: &mut HashMap<String, bool>) -> bool {
+        if let Some(&known) = memo.get(id) {
+            return known;
+        }
+        let answer = match self.nodes.get(id) {
+            Some(node) => match &node.state {
+                State::Done { seen, .. } => {
+                    node.bound.iter().any(|b| match &b.nested {
+                        Some((up, _)) => self.needs_compute_in(up, memo),
+                        None => false,
+                    }) || *seen != self.seen(node)
+                }
+                State::Fresh => true,
+            },
+            None => true,
+        };
+        memo.insert(id.to_string(), answer);
+        answer
     }
 
     fn forget(&mut self, id: &str) {
@@ -246,6 +472,7 @@ impl BoundGraph {
 
     /// Every raw input in the spec's whole closure must be a column.
     fn check_raw_inputs(&self, spec: &Value) -> Result<()> {
+        self.check()?;
         let op_name = spec.get("op").and_then(Value::as_str).unwrap_or_default();
         let def = self.registry.get(op_name)?;
         let inputs = spec
@@ -427,6 +654,8 @@ impl BoundGraph {
                 upstream,
                 dependents: HashSet::new(),
                 state: State::Fresh,
+                version: 0,
+                checked: 0,
                 kept: None,
             },
         );
@@ -470,7 +699,7 @@ impl BoundGraph {
         let mut order: Vec<String> = vec![];
         let mut seen: HashSet<String> = HashSet::new();
         fn visit(g: &BoundGraph, id: &str, seen: &mut HashSet<String>, order: &mut Vec<String>) {
-            if !seen.insert(id.to_string()) || !g.is_dirty(id) {
+            if !seen.insert(id.to_string()) || !g.needs_compute(id) {
                 return;
             }
             let Some(node) = g.nodes.get(id) else { return };
@@ -500,7 +729,7 @@ impl BoundGraph {
         for l in 0..depth {
             let wave: Vec<&String> = order.iter().filter(|id| level[*id] == l).collect();
             // Inputs for each node whose upstream all succeeded.
-            let mut jobs: Vec<(String, Vec<Input>)> = vec![];
+            let mut jobs: Vec<(String, Vec<Input>, Vec<u64>)> = vec![];
             'nodes: for id in wave {
                 let mut inputs = vec![];
                 for b in &self.nodes[id].bound {
@@ -511,9 +740,8 @@ impl BoundGraph {
                         }),
                         Some((up, index)) => match &self.nodes[up].state {
                             State::Done {
-                                generation,
-                                result: Ok(held),
-                            } if *generation == self.generation => match &**held {
+                                result: Ok(held), ..
+                            } if !self.needs_compute(up) => match &**held {
                                 Held::Columns(cols) => {
                                     inputs.push(Input::Held(cols[*index].clone()))
                                 }
@@ -523,7 +751,7 @@ impl BoundGraph {
                         },
                     }
                 }
-                jobs.push((id.clone(), inputs));
+                jobs.push((id.clone(), inputs, self.seen(&self.nodes[id])));
             }
             self.widest_wave = self.widest_wave.max(jobs.len());
             let next = std::sync::atomic::AtomicUsize::new(0);
@@ -531,7 +759,7 @@ impl BoundGraph {
             let work = || {
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((id, inputs)) = jobs.get(i) else {
+                    let Some((id, inputs, _)) = jobs.get(i) else {
                         break;
                     };
                     let t0 = std::time::Instant::now();
@@ -552,14 +780,19 @@ impl BoundGraph {
                     }
                 });
             }
-            let generation = self.generation;
             for (i, result, ms) in done.into_inner().expect("no worker panicked") {
-                let id = &jobs[i].0;
+                let (id, _, seen) = &jobs[i];
+                let version = self.next_version();
                 let node = self.nodes.get_mut(id).expect("still compiled");
                 if let Ok(held) = &result {
                     node.kept = Some(held.clone());
                 }
-                node.state = State::Done { generation, result };
+                node.version = version;
+                node.checked = self.touched;
+                node.state = State::Done {
+                    seen: seen.clone(),
+                    result,
+                };
                 self.prepared.insert(id.clone(), ms);
             }
         }
@@ -571,10 +804,12 @@ impl BoundGraph {
         let node = self.nodes.get(id).ok_or_else(|| {
             ProcessError::new(ErrorKind::Process, format!("'{id}' is not in this plan"))
         })?;
-        if let State::Done { generation, result } = &node.state
-            && *generation == self.generation
+        if let State::Done { result, .. } = &node.state
+            && !self.needs_compute(id)
         {
-            return result.clone();
+            let result = result.clone();
+            self.mark_checked(id);
+            return result;
         }
         let bound = node.bound.clone();
         // Upstream first. A failure there leaves this node as it was.
@@ -592,17 +827,51 @@ impl BoundGraph {
             }
         }
         let node = &self.nodes[id];
+        let seen = self.seen(node);
+        // Upstream is current now, so this node is dirty only if what it
+        // reads moved: a tick in another joined source leaves it warm.
+        if let State::Done {
+            seen: before,
+            result,
+        } = &node.state
+            && *before == seen
+        {
+            let result = result.clone();
+            self.mark_checked(id);
+            return result;
+        }
         let result = compute(node, &inputs, &self.series).map(Arc::new);
-        let generation = self.generation;
+        let version = self.next_version();
+        let touched = self.touched;
         let node = self.nodes.get_mut(id).expect("still compiled");
         if let Ok(held) = &result {
             node.kept = Some(held.clone());
         }
+        node.version = version;
+        node.checked = touched;
         node.state = State::Done {
-            generation,
+            seen,
             result: result.clone(),
         };
         result
+    }
+
+    /// Records a node, and everything it reads, as up to date with the
+    /// latest data.
+    fn mark_checked(&mut self, id: &str) {
+        let touched = self.touched;
+        let Some(node) = self.nodes.get_mut(id) else {
+            return;
+        };
+        node.checked = touched;
+        let ups: Vec<String> = node
+            .bound
+            .iter()
+            .filter_map(|b| b.nested.as_ref().map(|(up, _)| up.clone()))
+            .collect();
+        for up in ups {
+            self.mark_checked(&up);
+        }
     }
 
     fn bytes_of(&self, compiled: &Compiled) -> usize {
@@ -644,6 +913,13 @@ impl BoundGraph {
             }
         }
     }
+}
+
+fn quoted(keys: &[String]) -> String {
+    keys.iter()
+        .map(|k| format!("'{k}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Runs one node's op or fold over its inputs.
