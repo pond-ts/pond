@@ -9,7 +9,12 @@ import type { Registry } from '@pond-ts/process';
 import type { Session } from '../src/index.js';
 import { STUDIES } from '../src/catalog/index.js';
 import type { StudyDescriptor } from '../src/catalog/index.js';
-import { UNBRIDGED_STUDIES, studyOp, studyOps } from '../src/process/index.js';
+import {
+  UNBRIDGED_STUDIES,
+  studyOp,
+  studyOps,
+  studyRun,
+} from '../src/process/index.js';
 import { bars, columnValues, expectedColumns } from './catalog-fixture.js';
 
 /*
@@ -183,5 +188,162 @@ describe('studyOps', () => {
     const share = result.facts.find((f) => f.name === 'share')!;
     // 71 rows carry a 50-bar average (rows 49..119).
     expect(share).toMatchObject({ of: 71 });
+  });
+});
+
+describe('studyRun', () => {
+  const cellsOf = (column: unknown): (number | undefined)[] => {
+    const c = column as { length: number; read(i: number): unknown };
+    return Array.from({ length: c.length }, (_, i) => {
+      const v = c.read(i);
+      return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+    });
+  };
+  const run = (reg: Registry, spec: { op: string; inputs: string[] }) => {
+    const result = createHost({ registry: reg })
+      .add('bars', bars)
+      .run({
+        from: 'bars',
+        process: [spec],
+        select: [{ on: spec }],
+        assemble: false,
+        onError: 'throw',
+      });
+    return Object.values(result.outputs)
+      .flat()
+      .map((o) => cellsOf(result.columns![o.column]));
+  };
+
+  it("runs a study under the host's own role names, output names and op name", () => {
+    const d = STUDIES.find((s) => s.name === 'bollinger')!;
+    const bridged = studyOp(d);
+    const own = createRegistry().define({
+      ...bridged,
+      name: 'bands',
+      inputs: [{ role: 'input' }],
+      outputs: bridged.outputs.map((o) => ({
+        ...o,
+        id: o.id === 'value' ? 'Value' : o.id,
+      })),
+      run: studyRun(d, { roles: ['input'] }),
+    });
+    const got = run(own, { op: 'bands', inputs: ['close'] });
+    const want = run(createRegistry().define(bridged), {
+      op: 'bollinger',
+      inputs: ['close'],
+    });
+    expect(got).toHaveLength(d.outputs.length);
+    expect(got).toEqual(want);
+  });
+
+  it('runs a study the bridge refuses, with a default the host chose', () => {
+    const d = STUDIES.find((s) => s.name === 'swingIndex')!;
+    const limit = d.params['limit']!;
+    const own = createRegistry().define({
+      name: 'swingIndex',
+      family: d.family,
+      summary: d.summary,
+      params: {
+        limit: { kind: 'number', default: limit.example as number, min: 0 },
+      },
+      inputs: d.inputs.map((i) => ({ role: i.role })),
+      outputs: d.outputs.map((o) => ({ id: o.id, unit: o.unit })),
+      run: studyRun(d),
+    });
+    const inputs = d.inputs.map((i) => inputColumn(d, i.role));
+    const [got] = run(own, { op: 'swingIndex', inputs });
+    const call: Record<string, unknown> = { limit: limit.example };
+    for (const i of d.inputs) call[i.role] = inputColumn(d, i.role);
+    const direct = d.run(bars, call);
+    expect(got).toEqual(
+      columnValues(direct, expectedColumns(d)[0]!).map((v) =>
+        v !== undefined && Number.isFinite(v) ? v : undefined,
+      ),
+    );
+    expect(got!.some((v) => v !== undefined)).toBe(true);
+  });
+
+  it('runs a session study under its own role names, as the bridge does', () => {
+    const d = STUDIES.find((s) => s.name === 'pivotPoints')!;
+    const bridged = studyOp(d, { sessions });
+    const own = createRegistry().define({
+      ...bridged,
+      name: 'pivots',
+      inputs: [{ role: 'h' }, { role: 'l' }, { role: 'c' }],
+      run: studyRun(d, { sessions, roles: ['h', 'l', 'c'] }),
+    });
+    const got = run(own, { op: 'pivots', inputs: ['high', 'low', 'close'] });
+    const want = run(createRegistry().define(bridged), {
+      op: 'pivotPoints',
+      inputs: ['high', 'low', 'close'],
+    });
+    expect(got).toHaveLength(d.outputs.length);
+    expect(got).toEqual(want);
+    expect(got[0]!.some((v) => v !== undefined)).toBe(true);
+  });
+
+  it('passes a param the bridge leaves out once the host declares it', () => {
+    const d = STUDIES.find((s) => s.name === 'balanceOfPower')!;
+    const own = createRegistry().define({
+      name: 'bop',
+      family: d.family,
+      summary: d.summary,
+      params: { period: { kind: 'integer', default: 14, min: 1 } },
+      inputs: d.inputs.map((i) => ({ role: i.role })),
+      outputs: [{ id: '', unit: 'ratio' }],
+      run: studyRun(d),
+    });
+    const inputs = d.inputs.map((i) => inputColumn(d, i.role));
+    const [got] = run(own, { op: 'bop', inputs });
+    const call: Record<string, unknown> = { period: 14 };
+    for (const i of d.inputs) call[i.role] = inputColumn(d, i.role);
+    const smoothed = d.run(bars, call);
+    expect(got).toEqual(
+      columnValues(smoothed, expectedColumns(d)[0]!).map((v) =>
+        v !== undefined && Number.isFinite(v) ? v : undefined,
+      ),
+    );
+    // And it is not the raw ratio the bridge's op gives.
+    const [raw] = run(createRegistry().define(studyOp(d)), {
+      op: 'balanceOfPower',
+      inputs,
+    });
+    expect(got).not.toEqual(raw);
+  });
+
+  it('reports a role name the op does not declare when it runs', () => {
+    const d = STUDIES.find((s) => s.name === 'sma')!;
+    const own = createRegistry().define({
+      ...studyOp(d),
+      name: 'avg',
+      inputs: [{ role: 'input' }],
+      run: studyRun(d, { roles: ['inptu'] }),
+    });
+    expect(() => run(own, { op: 'avg', inputs: ['close'] })).toThrow(
+      /sma: the op has no input role 'inptu'/,
+    );
+  });
+
+  it('takes an empty role list as the catalog names, as Rust does', () => {
+    const d = STUDIES.find((s) => s.name === 'sma')!;
+    const own = createRegistry().define({
+      ...studyOp(d),
+      run: studyRun(d, { roles: [] }),
+    });
+    expect(run(own, { op: 'sma', inputs: ['close'] })).toEqual(
+      run(createRegistry().define(studyOp(d)), {
+        op: 'sma',
+        inputs: ['close'],
+      }),
+    );
+  });
+
+  it('refuses a role list of the wrong length, and a session study without sessions', () => {
+    const atr = STUDIES.find((s) => s.name === 'atr')!;
+    expect(() => studyRun(atr, { roles: ['x'] })).toThrow(
+      /atr reads 3 input\(s\) \(high, low, close\), but 1 role name\(s\) were given/,
+    );
+    const svwap = STUDIES.find((s) => s.name === 'sessionVwap')!;
+    expect(() => studyRun(svwap)).toThrow(/needs sessions/);
   });
 });
